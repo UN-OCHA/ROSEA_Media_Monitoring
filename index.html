@@ -694,12 +694,22 @@ function clrRes(){
 // Single words use \b word-boundary regex so "war" doesn't match inside "award"/"software",
 // and "aid" doesn't match inside "raid"/"said". Multi-word phrases use plain substring
 // (boundary risk is negligible for whole phrases like "world cup").
+// Single words also match their regular plural ("attack" → "attacks", "refugee" → "refugees",
+// "crash" → "crashes", "atrocity" → "atrocities"); without this, headlines that only used the
+// plural fell through to the "General" theme. Other inflections (-ing, -ed) still need their own entry.
 const _kwRe={};
+function pluralPattern(k){
+  const esc=s=>s.replace(/[.*+?^${}()|[\]\\]/g,"\\$&");
+  if(/[^aeiou]y$/.test(k))return `${esc(k.slice(0,-1))}(?:y|ies)`;
+  if(/(?:s|x|z|ch|sh)$/.test(k))return `${esc(k)}(?:es)?`;
+  if(/[a-z]$/.test(k))return `${esc(k)}s?`;
+  return esc(k);
+}
 function kwHit(lowerText,kw){
   const k=kw.toLowerCase().trim();
   if(!k)return false;
   if(k.includes(" "))return lowerText.includes(k);
-  if(!_kwRe[k])_kwRe[k]=new RegExp(`\\b${k.replace(/[.*+?^${}()|[\]\\]/g,"\\$&")}\\b`);
+  if(!_kwRe[k])_kwRe[k]=new RegExp(`\\b${pluralPattern(k)}\\b`);
   return _kwRe[k].test(lowerText);
 }
 function detectTheme(text){
@@ -790,14 +800,35 @@ function isTooOld(pubDate,since){
   return false; // No date info → allow through
 }
 
-// Limit articles per country+theme to prevent one topic dominating
+// Limit articles per country+theme to prevent one topic dominating.
+// Slots are shared round-robin across sources: each source's 1st article, then each one's
+// 2nd, and so on. Keeping the first `cap` to arrive let whichever source was fetched first
+// (a busy outlet feed) fill the bucket before late ones (Google News site: queries) landed.
 function capByTopic(alerts,cap=12){
-  const counts={};
-  return alerts.filter(a=>{
+  const groups=new Map(); // country||theme → Map(source → articles in arrival order)
+  for(const a of alerts){
     const k=`${a.country}||${a.theme}`;
-    counts[k]=(counts[k]||0)+1;
-    return counts[k]<=cap;
-  });
+    if(!groups.has(k))groups.set(k,new Map());
+    const bySrc=groups.get(k);
+    const s=(a.source||a.dataSource||"").toLowerCase().replace(/^www\./,"").trim();
+    if(!bySrc.has(s))bySrc.set(s,[]);
+    bySrc.get(s).push(a);
+  }
+  const keep=new Set();
+  for(const bySrc of groups.values()){
+    const queues=[...bySrc.values()];
+    let taken=0;
+    for(let round=0;taken<cap;round++){
+      let any=false;
+      for(const q of queues){
+        if(round>=q.length)continue;
+        any=true;
+        if(taken<cap){keep.add(q[round]);taken++;}
+      }
+      if(!any)break;
+    }
+  }
+  return alerts.filter(a=>keep.has(a));
 }
 // Regional terminology — lets genuinely region-wide articles ("drought across East Africa")
 // still match even though they name no specific country, as long as a country from that
@@ -1118,10 +1149,20 @@ const NO_RSS_SITES=new Set([
   "fanabc.com","abpinfo.bi","inside.news","nation.sc","jornalnoticias.co.mz",
   "nbcnews.na","nampa.org","dailynews.gov.bw","lesothotribune.co.ls",
   // Probed 2026-11-18: no usable feed at any common path — homepage-scraped instead
-  "addisstandard.com","lexpress.mg","namibian.com.na","sudantribune.com",
+  "lexpress.mg","namibian.com.na","sudantribune.com",
   "newzimbabwe.com","habarizacomores.com","observer.ug","mwnation.com",
   "rwandatoday.africa" // RSS feed republishes stale articles — scrape homepage instead
 ]);
+// Sites that answer every server-side request (homepage, /feed/, wp-json) with a Cloudflare
+// "Just a moment…" bot check, so neither their feed nor a homepage scrape can ever succeed.
+// Google News indexes them fully, so their articles are read from a site: search feed instead,
+// here in the outlet step, which runs in every scan mode and before the slow Google News sweep.
+// Probed 2026-12-23: addisstandard.com — 403 challenge on every path; Google News has ~100/week.
+const GNEWS_FEED_SITES=new Set(["addisstandard.com"]);
+function gnewsSiteFeedURL(site,days){
+  const q=`site:${site} when:${Math.max(days,7)}d`;
+  return `https://news.google.com/rss/search?q=${encodeURIComponent(q)}&hl=en-US&gl=US&ceid=US:en`;
+}
 // Sites whose RSS is NOT at /feed/ — override URL here
 const CUSTOM_RSS_URL={
   "bbc.com":              "https://feeds.bbci.co.uk/news/world/africa/rss.xml",
@@ -1193,12 +1234,14 @@ async function fetchCountryMediaRSS(countries,days){
       setStatus(`Country media — ${done}/${siteMap.size} outlets…`);
       return;
     }
-    // Sites with RSS: fetch feed directly
-    const rssUrl=CUSTOM_RSS_URL[site]||`https://${site}/feed/`;
+    // Sites with RSS: fetch feed directly (bot-checked sites: their Google News site: feed)
+    const viaGNews=GNEWS_FEED_SITES.has(site);
+    const rssUrl=viaGNews?gnewsSiteFeedURL(site,days):(CUSTOM_RSS_URL[site]||`https://${site}/feed/`);
     const text=await proxyFetch(rssUrl,10000);
     if(!text){
-      // RSS fetch failed — fall back to homepage scraping
-      const scraped=await scrapeHeadlines(site,country,isRegional);
+      // RSS fetch failed — fall back to homepage scraping. Pointless for bot-checked sites,
+      // whose homepage is the challenge page, so skip it rather than wait out its timeout.
+      const scraped=viaGNews?[]:await scrapeHeadlines(site,country,isRegional);
       results.push(...scraped);
       done++;
       setStatus(`Country media — ${done}/${siteMap.size} outlets…`);
