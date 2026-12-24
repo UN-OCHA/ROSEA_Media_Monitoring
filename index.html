@@ -542,7 +542,7 @@ const COUNTRY_MEDIA={
   south_sudan:["eyeradio.org","radiotamazuj.org"],
   sudan:["darfur24.com","radiodabanga.org","dabangasudan.org","suna-sd.net","sudantribune.com","sudanspost.com"],
   tanzania:["dailynews.co.tz","thecitizen.co.tz","ippmedia.com","mwananchi.co.tz"],
-  uganda:["monitor.co.ug","independent.co.ug","nbs.ug","observer.ug","nilepost.co.ug","ugandaradionetwork.net","newvision.co.ug","ugandatimes.ug"],
+  uganda:["monitor.co.ug","independent.co.ug","nbs.ug","observer.ug","nilepost.co.ug","ugandaradionetwork.com","newvision.co.ug","ugandatimes.ug"],
   zambia:["diggers.news","lusakatimes.com","mwebantu.com","times.co.zm","daily-mail.co.zm","zambianeye.com"],
   zimbabwe:["bulawayo24.com","cite.org.zw","newzimbabwe.com","herald.co.zw","heraldonline.co.zw","theindependent.co.zw","newsday.co.zw","zimlive.com"]
 };
@@ -944,6 +944,13 @@ function toAbsURL(href,site){
   if(href.startsWith("/"))return `https://${site}${href}`;
   return null;
 }
+// Sites whose article paths the generic filter below would reject as navigation.
+// New Vision files every article under /category/<section>/<slug>-NV_<id>_<mmyyyy>. Its World,
+// Sports and Entertainment sections are skipped: scraped headlines carry no country check, so a
+// World story would be filed under Uganda.
+const ARTICLE_PATH={
+  "newvision.co.ug":/^\/category\/(?!world\/|sports\/|entertainment\/)[a-z0-9-]+\/[a-z0-9-]+-NV_\d+/i
+};
 function isArticleURL(url,site){
   try{
     const u=new URL(url);
@@ -951,6 +958,7 @@ function isArticleURL(url,site){
     const siteClean=site.replace(/^www\./,"");
     if(!host.includes(siteClean)&&!siteClean.includes(host))return false;
     const p=u.pathname;
+    if(ARTICLE_PATH[siteClean])return ARTICLE_PATH[siteClean].test(p);
     if(p.length<6||p==="/")return false;
     // Skip category/nav pages
     if(/\/(category|tag|author|page|section|search|about|contact|home|login|signup|register|rss|feed|terms|privacy|adverti|jobs|subscribe)\b/i.test(p))return false;
@@ -982,17 +990,23 @@ async function scrapeHeadlines(site,country,isRegional=false){
         theme:detectTheme(title),severity:scoreSeverity(title),
         summary:title.trim(),date:"recent",source:site,url,dataSource:"countrymedia"});
     };
-    // Priority 1: headings that wrap or contain a link
+    // A card link often wraps a section label, the headline and a teaser
+    // ("News" + "Otuke man to face trial…"): when it holds a heading, the heading is the title.
+    const HEADING="h1,h2,h3,h4";
+    const titleOf=el=>((el.querySelector(HEADING)||el).textContent||"").replace(/\s+/g," ").trim();
+    // Priority 1: headings that contain a link, and links that contain a heading
     for(const el of dom.querySelectorAll("h1 a,h2 a,h3 a,h4 a"))
-      push(el.textContent.trim(),el.getAttribute("href"));
+      push(titleOf(el),el.getAttribute("href"));
+    for(const el of dom.querySelectorAll("a"))
+      if(el.querySelector(HEADING))push(titleOf(el),el.getAttribute("href"));
     // Priority 2: article/news class links
     for(const el of dom.querySelectorAll("article a,[class*='title'] a,[class*='headline'] a,[class*='story'] a,[class*='post'] a"))
-      push(el.textContent.trim(),el.getAttribute("href"));
+      push(titleOf(el),el.getAttribute("href"));
     // Priority 3: any link with substantial text (last resort)
     if(results.length<5){
       for(const el of dom.querySelectorAll("a")){
         if(el.textContent.trim().length>30)
-          push(el.textContent.trim(),el.getAttribute("href"));
+          push(titleOf(el),el.getAttribute("href"));
       }
     }
   }catch(e){}
@@ -1150,25 +1164,102 @@ const NO_RSS_SITES=new Set([
   "nbcnews.na","nampa.org","dailynews.gov.bw","lesothotribune.co.ls",
   // Probed 2026-11-18: no usable feed at any common path — homepage-scraped instead
   "lexpress.mg","namibian.com.na","sudantribune.com",
-  "newzimbabwe.com","habarizacomores.com","observer.ug","mwnation.com",
-  "rwandatoday.africa" // RSS feed republishes stale articles — scrape homepage instead
+  "newzimbabwe.com","habarizacomores.com","mwnation.com",
+  "rwandatoday.africa", // RSS feed republishes stale articles — scrape homepage instead
+  // Probed 2026-12-24: /rss/, /feed and /rss.xml all 404 (observer.ug now has a working /feed/)
+  "newvision.co.ug"
 ]);
 // Sites that answer every server-side request (homepage, /feed/, wp-json) with a Cloudflare
 // "Just a moment…" bot check, so neither their feed nor a homepage scrape can ever succeed.
-// Google News indexes them fully, so their articles are read from a site: search feed instead,
-// here in the outlet step, which runs in every scan mode and before the slow Google News sweep.
-// Probed 2026-12-23: addisstandard.com — 403 challenge on every path; Google News has ~100/week.
-const GNEWS_FEED_SITES=new Set(["addisstandard.com"]);
+// Their articles are read where they are republished instead, in the outlet step (every scan mode):
+//  1. AllAfrica's country feed (allAfricaFeed), which carries the outlet's English articles with
+//     descriptions starting "[Publisher]". Fetched straight from allafrica.com.
+//  2. A Bing News site: search (bingNews), for outlets Bing indexes; it lists about a day of
+//     articles. Tried only where it returned results when probed.
+//  3. A Google News site: search, which adds what the others miss. Google may not answer the
+//     app's Cloudflare server, so this route alone was not enough (2026-12-24).
+// `publisher` must match the " - Publisher" suffix Google puts on titles, so the routes dedupe.
+// Probed 2026-12-23/24: addisstandard.com and monitor.co.ug — 403 challenge on every path.
+// AllAfrica's Uganda feed carries almost only Nile Post, so it is no route for the Monitor.
+const BOT_CHECKED_SITES={
+  "addisstandard.com":{publisher:"Addis Standard",allAfricaFeed:"ethiopia"},
+  "monitor.co.ug":{publisher:"Daily Monitor",bingNews:true}
+};
 function gnewsSiteFeedURL(site,days){
   const q=`site:${site} when:${Math.max(days,7)}d`;
   return `https://news.google.com/rss/search?q=${encodeURIComponent(q)}&hl=en-US&gl=US&ceid=US:en`;
+}
+function bingSiteFeedURL(site){
+  return `https://www.bing.com/news/search?q=${encodeURIComponent("site:"+site)}&format=rss&count=50`;
+}
+// Bing links go through a click tracker; the article address is its url= parameter.
+function bingArticleURL(link){
+  try{const u=new URL(link);return u.searchParams.get("url")||link;}catch(e){return link;}
+}
+// AllAfrica leaves numeric entities inside CDATA ("El Ni&#xF1;o"). Only letters are decoded,
+// so this can never turn text into markup.
+function decodeLetterEntities(s){
+  return (s||"").replace(/&#(x[0-9a-f]+|\d+);/gi,(m,c)=>{
+    const ch=String.fromCodePoint(c[0].toLowerCase()==="x"?parseInt(c.slice(1),16):parseInt(c,10));
+    return /\p{L}/u.test(ch)?ch:m;
+  });
+}
+// Same story, two routes: AllAfrica "News - TPLF Warns of…" and Google "News: TPLF warns of… -
+// Addis Standard". Strip the label, the publisher suffix and punctuation so they compare equal.
+function headlineKey(title,publisher){
+  let t=(title||"").toLowerCase().trim();
+  const suffix=" - "+publisher.toLowerCase();
+  if(t.endsWith(suffix))t=t.slice(0,-suffix.length);
+  t=t.replace(/^#?(news analysis|news|analysis|daily_brief|daily brief|op-ed|opinion|interview|commentary|editorial)\s*[:\-–]\s*/,"");
+  return t.replace(/[^\p{L}\p{N}]+/gu,"").slice(0,48);
+}
+async function fetchBotCheckedSite(site,country,days,since){
+  const {publisher,allAfricaFeed,bingNews}=BOT_CHECKED_SITES[site];
+  const tag=`[${publisher}]`;
+  const [aaText,bingText,gnText]=await Promise.all([
+    allAfricaFeed?proxyFetch(`https://allafrica.com/tools/headlines/rdf/${allAfricaFeed}/headlines.rdf`,10000):null,
+    bingNews?proxyFetch(bingSiteFeedURL(site),10000):null,
+    proxyFetch(gnewsSiteFeedURL(site,days),10000)
+  ]);
+  const out=[],seen=new Set();
+  const add=(title,desc,link,pubDate)=>{
+    if(!title||!link||isTooOld(pubDate,since))return;
+    const key=headlineKey(title,publisher);
+    if(!key||seen.has(key))return;
+    seen.add(key);
+    const text=title+" "+desc;
+    out.push({title,country:matchCountry(text)||country,
+      theme:detectTheme(text),severity:scoreSeverity(text),
+      summary:desc.slice(0,500)+(desc.length>500?"…":""),
+      date:pubDate?new Date(pubDate).toISOString().slice(0,10):"recent",
+      source:publisher,url:link,dataSource:"countrymedia"});
+  };
+  for(const it of (aaText?parseRSS(aaText):[])){
+    if(!it.desc.startsWith(tag))continue;
+    add(decodeLetterEntities(it.title).trim(),decodeLetterEntities(it.desc.slice(tag.length)).trim(),it.link.trim(),it.pubDate);
+  }
+  for(const it of (bingText?parseRSS(bingText):[])){
+    const url=bingArticleURL(it.link.trim());
+    // A site: search can still return another outlet; keep only the outlet's own articles
+    if(!url.replace(/^https?:\/\/(www\.)?/,"").startsWith(site+"/"))continue;
+    add(it.title.trim(),it.desc,url,it.pubDate);
+  }
+  const gnSuffix=" - "+publisher;
+  for(const it of (gnText?parseRSS(gnText):[])){
+    const title=it.title.endsWith(gnSuffix)?it.title.slice(0,-gnSuffix.length):it.title;
+    add(title,it.desc,it.link,it.pubDate);
+  }
+  return out;
 }
 // Sites whose RSS is NOT at /feed/ — override URL here
 const CUSTOM_RSS_URL={
   "bbc.com":              "https://feeds.bbci.co.uk/news/world/africa/rss.xml",
   "aljazeera.com":        "https://www.aljazeera.com/xml/rss/all.xml",
-  "monitor.co.ug":        "https://www.monitor.co.ug/rss/",
-  "newvision.co.ug":      "https://www.newvision.co.ug/rss/",
+  // monitor.co.ug is bot-checked (BOT_CHECKED_SITES); newvision.co.ug has no feed (NO_RSS_SITES)
+  // Probed 2026-12-24: the bare independent.co.ug domain times out or returns 500; www answers.
+  "independent.co.ug":    "https://www.independent.co.ug/feed/",
+  // Uganda Radio Network: ugandaradionetwork.net is bot-checked; the live site is the .com one
+  "ugandaradionetwork.com":"https://ugandaradionetwork.com/s/feed/",
   "nation.africa":        "https://nation.africa/kenya/rss/",
   "standardmedia.co.ke":  "https://www.standardmedia.co.ke/rss/headlines.rss",
   "the-star.co.ke":       "https://www.the-star.co.ke/rss/",
@@ -1234,14 +1325,19 @@ async function fetchCountryMediaRSS(countries,days){
       setStatus(`Country media — ${done}/${siteMap.size} outlets…`);
       return;
     }
-    // Sites with RSS: fetch feed directly (bot-checked sites: their Google News site: feed)
-    const viaGNews=GNEWS_FEED_SITES.has(site);
-    const rssUrl=viaGNews?gnewsSiteFeedURL(site,days):(CUSTOM_RSS_URL[site]||`https://${site}/feed/`);
+    // Bot-checked sites: read where they are republished (AllAfrica, Google News)
+    if(BOT_CHECKED_SITES[site]){
+      results.push(...await fetchBotCheckedSite(site,country,days,since));
+      done++;
+      setStatus(`Country media — ${done}/${siteMap.size} outlets…`);
+      return;
+    }
+    // Sites with RSS: fetch feed directly
+    const rssUrl=CUSTOM_RSS_URL[site]||`https://${site}/feed/`;
     const text=await proxyFetch(rssUrl,10000);
     if(!text){
-      // RSS fetch failed — fall back to homepage scraping. Pointless for bot-checked sites,
-      // whose homepage is the challenge page, so skip it rather than wait out its timeout.
-      const scraped=viaGNews?[]:await scrapeHeadlines(site,country,isRegional);
+      // RSS fetch failed — fall back to homepage scraping
+      const scraped=await scrapeHeadlines(site,country,isRegional);
       results.push(...scraped);
       done++;
       setStatus(`Country media — ${done}/${siteMap.size} outlets…`);
