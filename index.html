@@ -446,7 +446,8 @@ const COUNTRY_ALIASES={
   south_sudan:["juba","malakal","bentiu","bor","wau","yei","torit"],
   kenya:["nairobi","mombasa","turkana","marsabit","mandera","kakuma","garissa","wajir"],
   uganda:["kampala","nakivale","bidi bidi","palorinya","arua","gulu","lira"],
-  mozambique:["maputo","cabo delgado","pemba","metuge","nampula","mocimboa"],
+  // Portuguese spellings too: LUSA, Notícias and Carta de Moçambique write "Moçambique"/"moçambicano"
+  mozambique:["maputo","cabo delgado","pemba","metuge","nampula","mocimboa","moçambique","moçambic","mocambique"],
   eswatini:["swaziland"],
   tanzania:["dar es salaam","dodoma","zanzibar","mwanza","arusha"],
   zimbabwe:["harare","bulawayo","hwange"],
@@ -519,7 +520,7 @@ const COUNTRY_KW={
 
 // Country-specific media outlets — built from ROSEA_Media_Sources.xlsx
 const COUNTRY_MEDIA={
-  angola:["jornaldeangola.ao","angolatelegraph.com","angop.ao","club-k.net","portaldeangola.com"],
+  angola:["jornaldeangola.ao","angolatelegraph.com","angop.ao","club-k.net","portaldeangola.com","novojornal.co.ao"],
   botswana:["dailynews.gov.bw","thegazette.news","guardiansun.co.bw","mmegi.bw","weekendpost.co.bw","sundaystandard.info"],
   burundi:["abpinfo.bi","iwacu-burundi.org","netpress.bi","burundi-agnews.org","sosmediasburundi.org"],
   comoros:["habarizacomores.com","comoresinfos.net"],
@@ -533,7 +534,7 @@ const COUNTRY_MEDIA={
   madagascar:["midi-madagasikara.mg","lagazette-dgi.com","laverite.mg","lexpress.mg","madagascar-tribune.com","malagasynews.com"],
   malawi:["malawivoice.com","malawi24.com","nyasatimes.com","times.mw","maravipost.com","mwnation.com"],
   mauritius:["lexpress.mu","inside.news"],
-  mozambique:["cartamz.com","aimnews.org","clubofmozambique.com","jornalnoticias.co.mz"],
+  mozambique:["cartamz.com","aimnews.org","clubofmozambique.com","jornalnoticias.co.mz","lusa.pt"],
   namibia:["namibian.com.na","nampa.org","neweralive.na","nbcnews.na"],
   rwanda:["ktpress.rw","newtimes.co.rw","taarifa.rw","rwandatoday.africa"],
   seychelles:["nation.sc","seychellesnewsagency.com"],
@@ -948,9 +949,22 @@ function toAbsURL(href,site){
 // New Vision files every article under /category/<section>/<slug>-NV_<id>_<mmyyyy>. Its World,
 // Sports and Entertainment sections are skipped: scraped headlines carry no country check, so a
 // World story would be filed under Uganda.
+// Novo Jornal (Angola): only its domestic news sections, not Internacional, Desporto or sponsored.
+// LUSA: only the Mozambique block of its Lusofonia page; the rest is Portugal, Brazil, Macau…
 const ARTICLE_PATH={
-  "newvision.co.ug":/^\/category\/(?!world\/|sports\/|entertainment\/)[a-z0-9-]+\/[a-z0-9-]+-NV_\d+/i
+  "newvision.co.ug":/^\/category\/(?!world\/|sports\/|entertainment\/)[a-z0-9-]+\/[a-z0-9-]+-NV_\d+/i,
+  "novojornal.co.ao":/^\/(?:politica|sociedade|economia)\/detalhe\//i,
+  "lusa.pt":/^\/lusofonia\/mozambique\/article\/\d{4}-\d{2}-\d{2}\//i
 };
+// Sites whose headlines are listed on a page other than the homepage
+const SCRAPE_PAGE={
+  "lusa.pt":"https://www.lusa.pt/lusofonia" // public page; the rest of lusa.pt is for subscribers
+};
+// Many sites put the publication date in the article address (/2026-12-28/ or /2026/12/28/)
+function dateFromURL(url){
+  const m=url.match(/\/(20\d{2})[-\/](0[1-9]|1[0-2])[-\/](0[1-9]|[12]\d|3[01])\//);
+  return m?`${m[1]}-${m[2]}-${m[3]}`:null;
+}
 function isArticleURL(url,site){
   try{
     const u=new URL(url);
@@ -966,29 +980,39 @@ function isArticleURL(url,site){
   }catch(e){return false;}
 }
 
-// Scrape article headlines from a site's homepage for sites that have no RSS
-async function scrapeHeadlines(site,country,isRegional=false){
-  const html=await proxyFetchHTML(`https://${site}/`,12000);
+// Scrape article headlines from a site's homepage for sites that have no RSS.
+// `since` (ms) drops headlines whose address carries an older date; undated ones are kept.
+async function scrapeHeadlines(site,country,isRegional=false,since=0){
+  const html=await proxyFetchHTML(SCRAPE_PAGE[site]||`https://${site}/`,12000);
   if(!html)return[];
   const results=[];
   try{
     const dom=new DOMParser().parseFromString(html,"text/html");
-    // Remove clutter
-    for(const el of dom.querySelectorAll("nav,footer,aside,script,style,header,form,[class*=menu],[class*=sidebar],[class*=widget],[id*=menu],[id*=sidebar]"))el.remove();
-    const seen=new Set();
+    // Remove clutter. Forms only when small (search box, newsletter sign-up): ASP.NET sites such
+    // as lusa.pt wrap the whole page in one <form>, and removing it removed every headline.
+    for(const el of dom.querySelectorAll("nav,footer,aside,script,style,header,form,[class*=menu],[class*=sidebar],[class*=widget],[id*=menu],[id*=sidebar]")){
+      if(el.tagName==="FORM"&&el.querySelectorAll("a").length>=20)continue;
+      el.remove();
+    }
+    const seen=new Set(),seenUrl=new Set();
     const push=(title,href)=>{
       if(!title||title.length<20||title.length>280)return;
       const url=toAbsURL(href,site);
       if(!url||!isArticleURL(url,site))return;
+      // A card often links the same article twice (headline, then teaser): keep the first
+      if(seenUrl.has(url))return;
+      const date=dateFromURL(url);
+      // A day of slack: the address carries the local publication date, not a UTC time
+      if(date&&since&&Date.parse(date)<since-86400000)return;
       const tk=title.slice(0,60).toLowerCase().replace(/\s+/g," ");
       if(seen.has(tk))return;
-      seen.add(tk);
+      seen.add(tk);seenUrl.add(url);
       if(results.length>=20)return;
       const matched=matchCountry(title);
       if(!matched&&isRegional)return; // generic wire — only keep headlines naming a selected country/region
       results.push({title:title.trim(),country:matched||country,
         theme:detectTheme(title),severity:scoreSeverity(title),
-        summary:title.trim(),date:"recent",source:site,url,dataSource:"countrymedia"});
+        summary:title.trim(),date:date||"recent",source:site,url,dataSource:"countrymedia"});
     };
     // A card link often wraps a section label, the headline and a teaser
     // ("News" + "Otuke man to face trial…"): when it holds a heading, the heading is the title.
@@ -1159,18 +1183,26 @@ async function fetchAllAfrica(days){
 // Sites known to have NO standard RSS feed — skip them
 const NO_RSS_SITES=new Set([
   "kenyanews.go.ke","ena.et","sona.so","suna-sd.net",
-  "nbs.ug","adi.dj","asenatv.com","shabait.com","angop.ao",
+  "nbs.ug","adi.dj","asenatv.com","shabait.com",
   "fanabc.com","abpinfo.bi","inside.news","nation.sc","jornalnoticias.co.mz",
   "nbcnews.na","nampa.org","dailynews.gov.bw","lesothotribune.co.ls",
   // Probed 2026-11-18: no usable feed at any common path — homepage-scraped instead
-  "lexpress.mg","namibian.com.na","sudantribune.com",
+  "namibian.com.na","sudantribune.com",
   "newzimbabwe.com","habarizacomores.com","mwnation.com",
   "rwandatoday.africa", // RSS feed republishes stale articles — scrape homepage instead
   // Probed 2026-12-24: /rss/, /feed and /rss.xml all 404 (observer.ug now has a working /feed/)
-  "newvision.co.ug"
+  "newvision.co.ug",
+  // Probed 2026-12-29: no feed at any common path. lusa.pt is scraped from SCRAPE_PAGE.
+  "novojornal.co.ao","lusa.pt"
 ]);
-// Sites that answer every server-side request (homepage, /feed/, wp-json) with a Cloudflare
-// "Just a moment…" bot check, so neither their feed nor a homepage scrape can ever succeed.
+// Outlets that cover many countries: a Google site: search would file all their other news
+// (LUSA's Portugal and Brazil stories) under the one country they are listed for. Google finds
+// nothing for "site:lusa.pt Moçambique" anyway, so they are read only from their own pages.
+const MULTI_COUNTRY_OUTLETS=new Set(["lusa.pt"]);
+// Sites the app's server cannot read directly, so neither their feed nor a homepage scrape works:
+// a bot check answers every request (addisstandard.com, monitor.co.ug, angop.ao), or the server
+// sends a broken certificate chain that strict clients refuse (sabcnews.com; tried directly
+// first, see WP_JSON_SITES). Browsers repair such chains silently, so the site opens fine by hand.
 // Their articles are read where they are republished instead, in the outlet step (every scan mode):
 //  1. AllAfrica's country feed (allAfricaFeed), which carries the outlet's English articles with
 //     descriptions starting "[Publisher]". Fetched straight from allafrica.com.
@@ -1179,11 +1211,23 @@ const NO_RSS_SITES=new Set([
 //  3. A Google News site: search, which adds what the others miss. Google may not answer the
 //     app's Cloudflare server, so this route alone was not enough (2026-12-24).
 // `publisher` must match the " - Publisher" suffix Google puts on titles, so the routes dedupe.
+// Compared case-insensitively: AllAfrica writes "[ANGOP]", Google " - Angop".
 // Probed 2026-12-23/24: addisstandard.com and monitor.co.ug — 403 challenge on every path.
 // AllAfrica's Uganda feed carries almost only Nile Post, so it is no route for the Monitor.
-const BOT_CHECKED_SITES={
+// Probed 2026-12-29: angop.ao — 503 with a JavaScript proof-of-work challenge on every path.
+// AllAfrica republishes only a few ANGOP stories a month; Bing lists about two days.
+// Probed 2026-12-29: sabcnews.com — leaf issued by "GeoTrust G5 … 2022 CA1" but the server sends
+// "GeoTrust TLS RSA CA G1", so OpenSSL and Node fail with "unable to verify the first certificate".
+// Bing article addresses carry the section, so (Bing only):
+//   skipPath    — sections never wanted (sport)
+//   foreignPath — world/Africa sections: kept only when the story names a selected country,
+//                 otherwise a Cuba or Cabo Verde story would be filed under Angola
+const BLOCKED_SITES={
   "addisstandard.com":{publisher:"Addis Standard",allAfricaFeed:"ethiopia"},
-  "monitor.co.ug":{publisher:"Daily Monitor",bingNews:true}
+  "monitor.co.ug":{publisher:"Daily Monitor",bingNews:true},
+  "angop.ao":{publisher:"ANGOP",allAfricaFeed:"angola",bingNews:true,
+    skipPath:/\/noticias\/desporto\//,foreignPath:/\/noticias\/(mundo|africa)\//},
+  "sabcnews.com":{publisher:"SABC News",bingNews:true}
 };
 function gnewsSiteFeedURL(site,days){
   const q=`site:${site} when:${Math.max(days,7)}d`;
@@ -1213,40 +1257,45 @@ function headlineKey(title,publisher){
   t=t.replace(/^#?(news analysis|news|analysis|daily_brief|daily brief|op-ed|opinion|interview|commentary|editorial)\s*[:\-–]\s*/,"");
   return t.replace(/[^\p{L}\p{N}]+/gu,"").slice(0,48);
 }
-async function fetchBotCheckedSite(site,country,days,since){
-  const {publisher,allAfricaFeed,bingNews}=BOT_CHECKED_SITES[site];
-  const tag=`[${publisher}]`;
+async function fetchBlockedSite(site,country,days,since){
+  const {publisher,allAfricaFeed,bingNews,skipPath,foreignPath}=BLOCKED_SITES[site];
+  const tag=`[${publisher}]`.toLowerCase();
   const [aaText,bingText,gnText]=await Promise.all([
     allAfricaFeed?proxyFetch(`https://allafrica.com/tools/headlines/rdf/${allAfricaFeed}/headlines.rdf`,10000):null,
     bingNews?proxyFetch(bingSiteFeedURL(site),10000):null,
     proxyFetch(gnewsSiteFeedURL(site,days),10000)
   ]);
   const out=[],seen=new Set();
-  const add=(title,desc,link,pubDate)=>{
+  const add=(title,desc,link,pubDate,foreign=false)=>{
     if(!title||!link||isTooOld(pubDate,since))return;
+    const text=title+" "+desc;
+    // A foreign-section story must name a selected country in its headline: the description
+    // opens with the agency's dateline ("Luanda - …"), which would always match Angola
+    const matched=foreign?matchCountry(title):matchCountry(text);
+    if(foreign&&!matched)return;
     const key=headlineKey(title,publisher);
     if(!key||seen.has(key))return;
     seen.add(key);
-    const text=title+" "+desc;
-    out.push({title,country:matchCountry(text)||country,
+    out.push({title,country:matched||country,
       theme:detectTheme(text),severity:scoreSeverity(text),
       summary:desc.slice(0,500)+(desc.length>500?"…":""),
       date:pubDate?new Date(pubDate).toISOString().slice(0,10):"recent",
       source:publisher,url:link,dataSource:"countrymedia"});
   };
   for(const it of (aaText?parseRSS(aaText):[])){
-    if(!it.desc.startsWith(tag))continue;
+    if(!it.desc.toLowerCase().startsWith(tag))continue;
     add(decodeLetterEntities(it.title).trim(),decodeLetterEntities(it.desc.slice(tag.length)).trim(),it.link.trim(),it.pubDate);
   }
   for(const it of (bingText?parseRSS(bingText):[])){
     const url=bingArticleURL(it.link.trim());
     // A site: search can still return another outlet; keep only the outlet's own articles
     if(!url.replace(/^https?:\/\/(www\.)?/,"").startsWith(site+"/"))continue;
-    add(it.title.trim(),it.desc,url,it.pubDate);
+    if(skipPath&&skipPath.test(url))continue;
+    add(it.title.trim(),it.desc,url,it.pubDate,!!(foreignPath&&foreignPath.test(url)));
   }
-  const gnSuffix=" - "+publisher;
+  const gnSuffix=(" - "+publisher).toLowerCase();
   for(const it of (gnText?parseRSS(gnText):[])){
-    const title=it.title.endsWith(gnSuffix)?it.title.slice(0,-gnSuffix.length):it.title;
+    const title=it.title.toLowerCase().endsWith(gnSuffix)?it.title.slice(0,-gnSuffix.length):it.title;
     add(title,it.desc,it.link,it.pubDate);
   }
   return out;
@@ -1255,11 +1304,14 @@ async function fetchBotCheckedSite(site,country,days,since){
 const CUSTOM_RSS_URL={
   "bbc.com":              "https://feeds.bbci.co.uk/news/world/africa/rss.xml",
   "aljazeera.com":        "https://www.aljazeera.com/xml/rss/all.xml",
-  // monitor.co.ug is bot-checked (BOT_CHECKED_SITES); newvision.co.ug has no feed (NO_RSS_SITES)
+  // monitor.co.ug is bot-checked (BLOCKED_SITES); newvision.co.ug has no feed (NO_RSS_SITES)
   // Probed 2026-12-24: the bare independent.co.ug domain times out or returns 500; www answers.
   "independent.co.ug":    "https://www.independent.co.ug/feed/",
   // Uganda Radio Network: ugandaradionetwork.net is bot-checked; the live site is the .com one
   "ugandaradionetwork.com":"https://ugandaradionetwork.com/s/feed/",
+  // L'Express de Madagascar runs on Blogger: /feed/ is a search page, the feed lives under /feeds/.
+  // It posts each day's edition (~20 articles) at once, so ask for 150 posts (about 8 days).
+  "lexpress.mg":          "https://www.lexpress.mg/feeds/posts/summary?alt=rss&max-results=150",
   "nation.africa":        "https://nation.africa/kenya/rss/",
   "standardmedia.co.ke":  "https://www.standardmedia.co.ke/rss/headlines.rss",
   "the-star.co.ke":       "https://www.the-star.co.ke/rss/",
@@ -1295,6 +1347,42 @@ const CUSTOM_RSS_URL={
   "allafrica.com":        "https://allafrica.com/tools/headlines/rdf/africa/headlines.rdf",
 };
 
+// WordPress outlets whose RSS holds only the last 10 posts: for a busy newsroom that is a few
+// hours, so a 3-day scan saw almost nothing. Their JSON API returns up to 100 posts since a date.
+// Probed 2026-12-29: sabcnews.com RSS 10 posts = 3 hours; JSON 100 posts = 3 days.
+const WP_JSON_SITES={
+  "sabcnews.com":"https://www.sabcnews.com/sabcnews/wp-json/wp/v2/posts"
+};
+// Text of an HTML fragment (titles and excerpts arrive with entities and <p> tags).
+// DOMParser never runs scripts; the result is plain text like any RSS title.
+function htmlText(s){
+  if(!s)return "";
+  const d=new DOMParser().parseFromString(`<!DOCTYPE html><html><body>${s}</body></html>`,"text/html");
+  return ((d.body&&d.body.textContent)||"").replace(/\s+/g," ").trim();
+}
+async function fetchWordPressJSON(site,country,since){
+  const after=new Date(since).toISOString().slice(0,19);
+  const text=await proxyFetchHTML(`${WP_JSON_SITES[site]}?per_page=100&after=${after}&_fields=date_gmt,title,link,excerpt`,12000);
+  // Any surprise in the reply returns null (fall back), never an error that would stop the
+  // whole outlet step
+  try{
+    const posts=JSON.parse(text);
+    if(!Array.isArray(posts))return null;
+    const out=[];
+    for(const p of posts){
+      const title=htmlText(p.title&&p.title.rendered),desc=htmlText(p.excerpt&&p.excerpt.rendered);
+      if(!title||typeof p.link!=="string"||!/^https?:\/\//i.test(p.link))continue;
+      const both=title+" "+desc;
+      out.push({title,country:matchCountry(both)||country,
+        theme:detectTheme(both),severity:scoreSeverity(both),
+        summary:desc.slice(0,500)+(desc.length>500?"…":""),
+        date:(p.date_gmt||"").slice(0,10)||"recent",
+        source:site,url:p.link,dataSource:"countrymedia"});
+    }
+    return out;
+  }catch(e){return null;}
+}
+
 async function fetchCountryMediaRSS(countries,days){
   const results=[];
   const since=Date.now()-(days*86400000);
@@ -1319,15 +1407,28 @@ async function fetchCountryMediaRSS(countries,days){
     const isRegional=REGIONAL_MEDIA.includes(site);
     // Sites with no RSS: scrape their homepage for headlines instead
     if(NO_RSS_SITES.has(site)){
-      const scraped=await scrapeHeadlines(site,country,isRegional);
+      const scraped=await scrapeHeadlines(site,country,isRegional,since);
       results.push(...scraped);
       done++;
       setStatus(`Country media — ${done}/${siteMap.size} outlets…`);
       return;
     }
-    // Bot-checked sites: read where they are republished (AllAfrica, Google News)
-    if(BOT_CHECKED_SITES[site]){
-      results.push(...await fetchBotCheckedSite(site,country,days,since));
+    // WordPress JSON API for short-feed sites. If the site is also in BLOCKED_SITES, its search
+    // routes start at the same time and are used only when the direct fetch fails, so a refused
+    // connection costs no extra wait. Otherwise a failure carries on to the RSS feed below.
+    if(WP_JSON_SITES[site]){
+      const fallback=BLOCKED_SITES[site]?fetchBlockedSite(site,country,days,since):null;
+      const posts=await fetchWordPressJSON(site,country,since);
+      if(posts||fallback){
+        results.push(...(posts||await fallback));
+        done++;
+        setStatus(`Country media — ${done}/${siteMap.size} outlets…`);
+        return;
+      }
+    }
+    // Sites the server can't read: read where they are republished (AllAfrica, Bing, Google News)
+    if(BLOCKED_SITES[site]){
+      results.push(...await fetchBlockedSite(site,country,days,since));
       done++;
       setStatus(`Country media — ${done}/${siteMap.size} outlets…`);
       return;
@@ -1337,7 +1438,7 @@ async function fetchCountryMediaRSS(countries,days){
     const text=await proxyFetch(rssUrl,10000);
     if(!text){
       // RSS fetch failed — fall back to homepage scraping
-      const scraped=await scrapeHeadlines(site,country,isRegional);
+      const scraped=await scrapeHeadlines(site,country,isRegional,since);
       results.push(...scraped);
       done++;
       setStatus(`Country media — ${done}/${siteMap.size} outlets…`);
@@ -1443,7 +1544,7 @@ async function fetchGoogleNews(countries,days){
     if(useMedia){
       for(const c of countries){
         for(const site of (COUNTRY_MEDIA[idMap[c]]||[]))
-          if(NO_RSS_SITES.has(site)) queries.push({q:`site:${site}`,country:c});
+          if(NO_RSS_SITES.has(site)&&!MULTI_COUNTRY_OUTLETS.has(site)) queries.push({q:`site:${site}`,country:c});
       }
     }
   }
@@ -1495,6 +1596,7 @@ async function fetchGoogleNews(countries,days){
     if(useMedia){
       for(const c of countries){
         for(const site of (COUNTRY_MEDIA[idMap[c]]||[])){
+          if(MULTI_COUNTRY_OUTLETS.has(site))continue;
           queries.push({q:`site:${site}`,country:c});
           queries.push({q:`site:${site} (${MASTER_KW})`,country:c});
         }
